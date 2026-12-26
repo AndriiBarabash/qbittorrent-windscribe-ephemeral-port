@@ -1,6 +1,6 @@
 /**
  * Destructive live integration test for the Windscribe port-forwarding write
- * endpoints: postEphPort (create) and deleteEphPort (delete).
+ * endpoints: POST (create) and DELETE (delete) EphPortForwarding.
  *
  * This MUTATES your Windscribe account, so it only runs when RUN_DESTRUCTIVE is
  * set. It performs a create/delete round trip and, via an `after` hook, leaves
@@ -10,7 +10,7 @@
  */
 import {after, before, describe, it} from 'node:test';
 import assert from 'node:assert/strict';
-import type {CsrfInfo, WindscribeClient} from '../src/WindscribeClient.js';
+import type {WindscribeClient} from '../src/WindscribeClient.js';
 import {hasWindscribeCreds, newWindscribeClient, runDestructive} from './helpers.js';
 
 const skip = !hasWindscribeCreds
@@ -21,35 +21,34 @@ const skip = !hasWindscribeCreds
 
 describe('Windscribe port forwarding — write (destructive, live)', {skip}, () => {
   let client: WindscribeClient;
-  let csrf: CsrfInfo;
 
-  before(async () => {
+  before(() => {
     client = newWindscribeClient();
-    // The CSRF token is required by both write endpoints and is reusable across them.
-    csrf = await client.getMyAccountCsrfToken();
   });
 
-  it('creates a matching ephemeral port (postEphPort)', async () => {
+  it('creates a matching ephemeral port (POST EphPortForwarding)', async () => {
     // Start from a clean slate so we exercise a real creation.
     const current = await client.getPortForwardingInfo();
-    if (current.epfExpires > 0) {
-      await client.removeEphemeralPort(csrf);
+    if (current) {
+      await client.removeEphemeralPort(current.id);
     }
 
-    const created = await client.requestMatchingEphemeralPort(csrf);
-    assert.ok(created.epfExpires > 0, 'created port should have an expiry');
-    assert.ok(created.ports.length > 0 && created.ports[0] > 0, 'created port should expose a port number');
+    const created = await client.requestMatchingEphemeralPort();
+    assert.ok(created.startTs > 0, 'created port should have a creation time');
+    assert.equal(created.ports[0], created.ports[1], 'created port should be a matching one');
 
     // Confirm it is visible via the read endpoint too.
     const readback = await client.getPortForwardingInfo();
-    assert.equal(readback.ports[0], created.ports[0], 'read-back port should match the created port');
+    assert.equal(readback?.ports[0], created.ports[0], 'read-back port should match the created port');
   });
 
-  it('deletes the ephemeral port (deleteEphPort)', async () => {
-    await client.removeEphemeralPort(csrf);
+  it('deletes the ephemeral port (DELETE EphPortForwarding)', async () => {
+    const current = await client.getPortForwardingInfo();
+    assert.ok(current, 'a port should exist before deleting it');
+    await client.removeEphemeralPort(current.id);
 
     const afterDelete = await client.getPortForwardingInfo();
-    assert.equal(afterDelete.epfExpires, 0, 'port should be gone after delete');
+    assert.equal(afterDelete, null, 'port should be gone after delete');
   });
 
   // Leave the account the way the app expects it: with a matching port active.
@@ -58,8 +57,8 @@ describe('Windscribe port forwarding — write (destructive, live)', {skip}, () 
       return;
     }
     const state = await client.getPortForwardingInfo();
-    if (state.epfExpires === 0) {
-      await client.requestMatchingEphemeralPort(csrf);
+    if (!state) {
+      await client.requestMatchingEphemeralPort();
     }
   });
 });
