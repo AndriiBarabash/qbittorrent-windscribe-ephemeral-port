@@ -11,11 +11,11 @@ const lock = new AsyncLock();
 
 const userAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36';
 
-// Base URL for Windscribe's JSON API, used for authentication.
+// Base URL for Windscribe's JSON API, used for authentication and port forwarding.
 const API_BASE_URL = 'https://api.windscribe.com';
 
-// Static client secret used to sign every API request, extracted from the
-// Windscribe clients. Each request must carry `time` (unix seconds) and
+// Static client secret used to sign the login requests, extracted from the
+// Windscribe clients. Each login request must carry `time` (unix seconds) and
 // `client_auth_hash = md5(CLIENT_AUTH_SECRET + time)`.
 const CLIENT_AUTH_SECRET = '952b4412f002315aa50751032fcaab03';
 
@@ -29,19 +29,69 @@ function buildClientAuthQuery(): string {
   return `time=${time}&client_auth_hash=${clientAuthHash}`;
 }
 
-export interface CsrfInfo {
-  csrfTime: number;
-  csrfToken: string;
-}
+// Error code returned by the API when the session is missing, invalid or expired.
+const ERROR_SESSION_INVALID = 701;
+
+// Ephemeral ports live for 7 days.
+const EPF_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
 
 export interface PortForwardingInfo {
-  epfExpires: number;
-  ports: number[];
+  id: string; // needed to delete the port
+  startTs: number; // creation time in unix seconds
+  ports: [external: number, internal: number];
+}
+
+interface ApiResponse {
+  errorCode?: number;
+  errorMessage?: string;
+  errorDescription?: string;
+  data?: unknown;
+}
+
+interface RawPortForward {
+  id?: number | string;
+  // names used by data.epf
+  ext?: number | string;
+  int?: number | string;
+  // names used by the list variants
+  external_port?: number | string;
+  internal_port?: number | string;
+  start_ts?: number | string;
 }
 
 export interface WindscribePort {
   port: number,
   expires: Date,
+}
+
+// Extract the active port from an API response. Accepts the same response shapes
+// as the Windscribe website: a list of ports, or a single `epf` object.
+function parsePortForwardingInfo(res: ApiResponse): PortForwardingInfo | null {
+  const data = res.data as RawPortForward[] | {
+    ports?: RawPortForward[];
+    port_forwards?: RawPortForward[];
+    epf?: RawPortForward;
+  } | null | undefined;
+
+  const list = [data, !Array.isArray(data) && data?.ports, !Array.isArray(data) && data?.port_forwards]
+    .find((x): x is RawPortForward[] => Array.isArray(x));
+  const raw = list ? list[0] : !Array.isArray(data) && data?.epf;
+  if (!raw) {
+    return null;
+  }
+
+  const external = Number(raw.ext ?? raw.external_port);
+  const internal = Number(raw.int ?? raw.internal_port);
+  const startTs = Number(raw.start_ts);
+  if (!(external > 0) || !(internal > 0) || !(startTs > 0)) {
+    throw new Error(`Unrecognized port data: ${JSON.stringify(raw)}`);
+  }
+
+  return {
+    id: String(raw.id ?? external),
+    startTs: startTs < 1e12 ? startTs : Math.floor(startTs / 1000), // tolerate milliseconds
+    ports: [external, internal],
+  };
 }
 
 export class WindscribeClient {
@@ -75,35 +125,30 @@ export class WindscribeClient {
   }
 
   async updatePort(): Promise<WindscribePort> {
-    // get csrf token and time to pass on to future requests
-    // this will also verify if we are logged in and login if not
-    const csrfToken = await this.getMyAccountCsrfToken();
-
-    // check for current status
+    // check for current status, this will also log in if needed
     let portForwardingInfo = await this.getPortForwardingInfo();
 
     // check for mismatched ports if any present
-    if (portForwardingInfo.ports.length == 2 && portForwardingInfo.ports[0] != portForwardingInfo.ports[1]) {
+    if (portForwardingInfo && portForwardingInfo.ports[0] != portForwardingInfo.ports[1]) {
       console.log('Detected mismatched ports, removing existing ports');
-      await this.removeEphemeralPort(csrfToken);
+      await this.removeEphemeralPort(portForwardingInfo.id);
 
       // update data to match current state
-      portForwardingInfo.ports = [];
-      portForwardingInfo.epfExpires = 0;
+      portForwardingInfo = null;
       await this.cache.delete('port');
     }
 
     // request new port if we don't have any
-    if (portForwardingInfo.epfExpires == 0) {
+    if (!portForwardingInfo) {
       console.log('No windscribe port configured, requesting new matching ephemeral port');
-      portForwardingInfo = await this.requestMatchingEphemeralPort(csrfToken);
+      portForwardingInfo = await this.requestMatchingEphemeralPort();
     } else {
       console.log(`Using existing windscribe ephemeral port: ${portForwardingInfo.ports[0]}`);
     }
 
     const ret = {
       port: portForwardingInfo.ports[0],
-      expires: new Date((portForwardingInfo.epfExpires + 86400 * 7) * 1000),
+      expires: new Date((portForwardingInfo.startTs + EPF_LIFETIME_SECONDS) * 1000),
     };
 
     await this.cache.set('port', ret.port.toString(), ret.expires.getTime() - Date.now());
@@ -256,7 +301,7 @@ export class WindscribeClient {
         throw new Error('No session_auth_hash in session response');
       }
 
-      // This value is the ws_session_auth_hash cookie used for all windscribe.com requests.
+      // This value is the bearer token used for all further API requests.
       console.log('Successfully got login cookies');
       return {
         value: sessionAuthHash,
@@ -275,129 +320,86 @@ export class WindscribeClient {
     return this.getSession(true);
   }
 
-  async getMyAccountCsrfToken(forceLogin: boolean = false): Promise<CsrfInfo> {
-    try {
-      const sessionCookie = await this.getSession(forceLogin);
+  /**
+   * Call the ephemeral port forwarding API, the same one used by
+   * https://windscribe.com/myaccount/port-forwarding. Logs in again (once) if the
+   * session was rejected.
+   */
+  private async portForwardingRequest(
+    method: 'GET' | 'POST' | 'DELETE',
+    params: Record<string, string> = {},
+    forceLogin: boolean = false,
+  ): Promise<ApiResponse> {
+    const session = await this.getSession(forceLogin);
 
-      // get page
-      const res = await axios.get<string>('https://windscribe.com/myaccount', {
-        headers: {
-          'Cookie': `ws_session_auth_hash=${sessionCookie};`,
-          'User-Agent': userAgent,
-        },
-        maxRedirects: 0,
-        validateStatus: status => [302, 200].includes(status),
-      });
+    const res = await axios.request<ApiResponse>({
+      url: `${API_BASE_URL}/EphPortForwarding`,
+      method,
+      headers: {
+        'Authorization': `Bearer ${session}`,
+        'User-Agent': userAgent,
+        'Origin': 'https://windscribe.com',
+        'Referer': 'https://windscribe.com/',
+        ...(method != 'GET' && {'Content-Type': 'application/x-www-form-urlencoded'}),
+      },
+      data: method == 'GET' ? undefined : qs.stringify({session_auth_hash: session, ...params}),
+      // API errors come with a 4xx status and details in the body
+      validateStatus: status => status >= 200 && status < 500,
+    });
 
-      if (res.status == 302) {
-        // force to login again as the current session is invalid
-        return await this.getMyAccountCsrfToken(true);
-      }
-
-      // extract csrf tokena and time from page content
-      const csrfTime = /csrf_time = (\d+);/.exec(res.data)[1];
-      const csrfToken = /csrf_token = '(\w+)';/.exec(res.data)[1];
-
-      return {
-        csrfTime: +csrfTime,
-        csrfToken: csrfToken,
-      };
-    } catch (error) {
-      throw new Error(`Failed to get csrf token from my account page: ${error.message}`);
+    if (res.data?.errorCode === ERROR_SESSION_INVALID && !forceLogin) {
+      // force to login again as the current session is invalid
+      return this.portForwardingRequest(method, params, true);
     }
+
+    if (res.data?.errorCode) {
+      throw new Error(`API error (${res.data.errorCode}): ${res.data.errorMessage ?? res.data.errorDescription}`);
+    }
+
+    // anything else that isn't a successful JSON response (for example a Cloudflare page)
+    if (res.status >= 300 || typeof res.data != 'object' || res.data === null) {
+      throw new Error(`Unexpected API response (HTTP ${res.status})`);
+    }
+
+    return res.data;
   }
 
-  async getPortForwardingInfo(): Promise<PortForwardingInfo> {
+  /**
+   * Get the active ephemeral port, or null if there is none.
+   */
+  async getPortForwardingInfo(): Promise<PortForwardingInfo | null> {
     try {
-      const sessionCookie = await this.getSession();
-
-      // load sub page
-      const res = await axios.get<string>('https://windscribe.com/staticips/load', {
-        headers: {
-          'Cookie': `ws_session_auth_hash=${sessionCookie};`,
-          'User-Agent': userAgent,
-        }
-      });
-
-      // extract data from page
-      const epfExpires = res.data.match(/epfExpires = (\d+);/)[1]; // this is always present. set to 0 if no port is active
-      // Extract ports from the new UI structure: <span class="pf-ext">10583</span> and <span class="pf-int">10011</span>
-      const extPort = res.data.match(/<span class="pf-ext">(\d+)<\/span>/)?.[1];
-      const intPort = res.data.match(/<span class="pf-int">(\d+)<\/span>/)?.[1];
-      const ports = [extPort, intPort].filter((p): p is string => p !== undefined).map(p => +p);
-
-      return {
-        epfExpires: +epfExpires,
-        ports,
-      };
+      return parsePortForwardingInfo(await this.portForwardingRequest('GET'));
     } catch (error) {
       throw new Error(`Failed to get port forwarding info: ${error.message}`);
     }
   }
 
-  async removeEphemeralPort(csrfInfo: CsrfInfo): Promise<void> {
+  async removeEphemeralPort(id: string): Promise<void> {
     try {
-      const sessionCookie = await this.getSession();
-
-      // remove port
-      const res = await axios.post<{success: number, epf: boolean, message?: string}>('https://windscribe.com/staticips/deleteEphPort', qs.stringify({
-        ctime: csrfInfo.csrfTime,
-        ctoken: csrfInfo.csrfToken
-      }), {
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          'Cookie': `ws_session_auth_hash=${sessionCookie};`,
-          'User-Agent': userAgent,
-        }
-      });
-
-      // check for errors
-      if (res.data.success == 0) {
-        throw new Error(`success = 0; ${res.data.message ?? 'No message'}`);
-      }
-
-      // make sure we actually removed it
-      if (res.data.epf == false) {
-        console.warn('Tried to remove a non-existent ephemeral port, ignoring');
-      } else {
-        console.log('Deleted ephemeral port');
-      }
+      await this.portForwardingRequest('DELETE', {id});
+      console.log('Deleted ephemeral port');
     } catch (error) {
       throw new Error(`Failed to delete ephemeral port: ${error.message}`);
     }
   }
 
-  async requestMatchingEphemeralPort(csrfInfo: CsrfInfo): Promise<PortForwardingInfo> {
+  async requestMatchingEphemeralPort(): Promise<PortForwardingInfo> {
     try {
-      const sessionCookie = await this.getSession();
+      // not sending a port requests a matching one
+      await this.portForwardingRequest('POST');
 
-      // request new port
-      const res = await axios.post<{success: number, message?: string, epf?: {ext: number, int: number, start_ts: number}}>('https://windscribe.com/staticips/postEphPort', qs.stringify({
-        ctime: csrfInfo.csrfTime,
-        ctoken: csrfInfo.csrfToken,
-        port: '', // empty string for a matching port
-      }), {
-        headers: {
-          'content-type': 'application/x-www-form-urlencoded',
-          'Cookie': `ws_session_auth_hash=${sessionCookie};`,
-          'User-Agent': userAgent,
-        }
-      });
-
-      // check for errors
-      if (res.data.success == 0) {
-        throw new Error(`success = 0; ${res.data.message ?? 'No message'}`);
+      // read the new port back, just like the website does
+      const res = await this.portForwardingRequest('GET');
+      const info = parsePortForwardingInfo(res);
+      if (!info) {
+        throw new Error(`No port present after requesting one, got: ${JSON.stringify(res.data)}`);
       }
 
-      // epf should be present by this point
-      const epf = res.data.epf!;
-      console.log(`Created new matching ephemeral port: ${epf.ext}`);
-      return {
-        epfExpires: epf.start_ts,
-        ports: [epf.ext, epf.int],
-      };
+      console.log(`Created new matching ephemeral port: ${info.ports[0]}`);
+      return info;
     } catch (error) {
-      throw new Error(`Failed to request matching ephemeral port: ${error instanceof Error ? error.message : error}`);
+      throw new Error(`Failed to request matching ephemeral port: ${error.message}`);
     }
   }
 
